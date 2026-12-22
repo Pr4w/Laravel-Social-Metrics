@@ -60,8 +60,8 @@ class MetricsOrchestrator
      *
      * Refs are grouped by platform, then by account: each account has its own
      * token and batch endpoints take one token per request, so account is the
-     * grouping unit. A token is taken from the ref's accessToken if present,
-     * otherwise from the resolver.
+     * grouping unit (and, within it, a LinkedIn page: see groupKey). A token is
+     * taken from the ref's accessToken if present, otherwise from the resolver.
      *
      * @param  iterable<PostRef>  $refs
      */
@@ -79,7 +79,7 @@ class MetricsOrchestrator
                 continue;
             }
 
-            $groups = $platformRefs->groupBy(fn (PostRef $r) => (string) ($r->accountId ?? $r->accessToken ?? ''));
+            $groups = $platformRefs->groupBy(fn (PostRef $r) => $this->groupKey($r));
 
             foreach ($groups as $group) {
                 /** @var PostRef $first */
@@ -149,6 +149,46 @@ class MetricsOrchestrator
     }
 
     /**
+     * The account, plus whose post the ref says it is: a LinkedIn page's or the
+     * member's own. A group runs with the meta of its first ref, and one member's
+     * token can read their posts and several pages': in one group they would all
+     * be read as the first one. Other meta keys don't split a group, so batch
+     * endpoints keep their batches.
+     */
+    private function groupKey(PostRef $ref): string
+    {
+        $account = $ref->accountId ?? $ref->accessToken ?? '';
+        $page = $ref->meta['organization_urn'] ?? $ref->meta['urn'] ?? '';
+        $person = isset($ref->meta['is_person']) ? (int) (bool) $ref->meta['is_person'] : '';
+
+        return "{$account}|{$page}|{$person}";
+    }
+
+    /**
+     * The meta of a resolved account. The resolver's replaces the inline one, except
+     * for whose post it is (see groupKey): the ref knows it, the account doesn't. A
+     * page named by the ref also sets aside the resolver's is_person, which is about
+     * the account. Null inline values say nothing.
+     */
+    private function resolvedMeta(array $resolved, array $inline, MetricScope $scope): array
+    {
+        if ($resolved === [] || $scope !== MetricScope::Post) {
+            return $resolved ?: $inline;
+        }
+
+        $owner = array_filter(
+            array_intersect_key($inline, array_flip(['organization_urn', 'urn', 'is_person'])),
+            fn ($value) => $value !== null,
+        );
+
+        if (isset($owner['organization_urn']) || isset($owner['urn'])) {
+            unset($resolved['is_person']);
+        }
+
+        return $owner + $resolved;
+    }
+
+    /**
      * Build a context, resolving a token where the driver needs one. Returns
      * null (and records an error) when auth cannot be satisfied.
      */
@@ -215,7 +255,9 @@ class MetricsOrchestrator
             return null;
         }
 
-        return new MetricsContext($platform, $resolved->accessToken, $accountId, $resolved->meta ?: $inlineMeta, $config);
+        return new MetricsContext(
+            $platform, $resolved->accessToken, $accountId, $this->resolvedMeta($resolved->meta, $inlineMeta, $scope), $config,
+        );
     }
 
     private function tryResolve(TokenResolver|Closure $resolver, string $platform, string|int|null $accountId): ?ResolvedAccount

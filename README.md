@@ -87,6 +87,7 @@ $result = SocialMetrics::fetchPosts([
     PostRef::make('instagram_login', '180000...', accountId: 9),  // Instagram Login token (IGAA...)
     PostRef::make('youtube', 'dQw4w9WgXcQ', meta: ['api_key' => $ytKey]),  // key-based, no token
     PostRef::make('linkedin', 'urn:li:share:7123...', accountId: 3),
+    PostRef::make('linkedin', 'urn:li:share:7124...', accountId: 3, meta: ['organization_urn' => 'urn:li:organization:123']),  // a page's post
 ]);
 ```
 
@@ -99,7 +100,9 @@ Two extras, both optional:
 - Pass a resolver for a single call instead of globally: `SocialMetrics::fetchPosts($refs, $resolver)`.
 - If your `accountId` is a DB key rather than the platform-native id, return the native
   id in the resolver's `meta` (see [How identifiers work](#how-identifiers-work-accountid-first-meta-for-the-rest)).
-  Otherwise `meta` is unnecessary.
+  Otherwise `meta` is unnecessary. When the resolver supplies the token, a non-empty
+  `meta` from it replaces the ref's, except for whose LinkedIn post it is: a post ref's
+  own `organization_urn` or `is_person` is kept.
 
 In practice you map stored publications straight into refs:
 
@@ -198,7 +201,9 @@ Every driver is handed the same three things: the platform, one **native id**, a
 **token**. `accountId` is that native id — you rarely need `meta` at all.
 
 - **Post metrics.** The post's `nativeId` carries the id; `accountId` is only a label
-  (it groups refs and selects the token). It can be anything.
+  (it groups refs and selects the token). It can be anything. One exception: a LinkedIn
+  page's posts are read through the page, so its URN has to be the `accountId`, or
+  `meta['organization_urn']` when the `accountId` is your own label.
 - **Account metrics.** There is no separate id, so the driver uses `accountId` itself
   as the platform-native account id (IG user id, YouTube channel id, LinkedIn URN, …).
   Pass the real native id as `accountId` and you need nothing else.
@@ -222,7 +227,7 @@ identifiers are never read from the package config — you supply them per call.
 | facebook  | `page_id`            | `facebook_content` | Post nativeId is the `{pageId}_{postId}` composite (feed posts and reels); a bare id is a video id. Composite ids are routed by their attachment; force it with `facebook_content` = `post`/`reel` |
 | threads   | `threads_user_id`    | —                  | account metrics only |
 | youtube   | `channel_id`         | `api_key`          | auth is chosen by field: `accessToken` → OAuth (`mine=true`, no id needed); otherwise `meta['api_key']` + a `channel_id` |
-| linkedin  | (pass the URN as `accountId`) | `is_person`, `organization_urn` | type is read from the URN; see LinkedIn note below |
+| linkedin  | (pass the URN as `accountId`) | `is_person`, `organization_urn` | type is read from the URN, for posts too: a page's posts need its URN; see LinkedIn note below |
 | tiktok    | —                    | —                  | open_id comes back from the API |
 | twitter   | —                    | —                  | post metrics only; nativeId is the post id |
 | bluesky   | `did`                | —                  | no token; nativeId is the post's AT URI in its DID form; the account is a DID or a handle |
@@ -333,28 +338,64 @@ platform APIs.
   LinkedIn) were written from the
   documented API shapes, not from battle-tested code like the post-level fetchers.
   Confirm field names and permissions against current docs.
-- **LinkedIn post metrics** come from two sources:
+- **LinkedIn post metrics** depend on whose posts they are. When the context names an
+  organization (its URN as `accountId`, or `meta['organization_urn']` from the ref or the
+  resolver), they are read as that page's posts; otherwise as the member's own. A
+  `urn:li:person:…` as `accountId` always means the member. If your resolver returns an
+  `organization_urn` for an account that also has personal posts, set
+  `meta: ['is_person' => true]` on those refs: they would otherwise be read as the page's,
+  and come back with null views, reach and shares.
 
-  | metric | source | scope |
-  |--------|--------|-------|
-  | views (impressions), reach, shares, likes, comments, saves | `memberCreatorPostAnalytics` (`IMPRESSION`, `MEMBERS_REACHED`, `RESHARE`, `REACTION`, `COMMENT`, `POST_SAVE`) | `r_member_postAnalytics` |
-  | likes, comments (fallback) | `socialActions` | `r_organization_social` (on a member's post it needs `r_member_social`, which regular apps don't get) |
+  | posts | metric | source | scope |
+  |-------|--------|--------|-------|
+  | member | views (impressions), reach, shares, likes, comments, saves | `memberCreatorPostAnalytics` (`IMPRESSION`, `MEMBERS_REACHED`, `RESHARE`, `REACTION`, `COMMENT`, `POST_SAVE`) | `r_member_postAnalytics` |
+  | member | likes, comments (fallback) | `socialActions` | `r_member_social`, which regular apps don't get |
+  | page | views (impressions), reach, shares | `organizationalEntityShareStatistics` (`impressionCount`, `uniqueImpressionsCount`, `shareCount`) | `rw_organization_admin`, from an `ADMINISTRATOR` of the page |
+  | page | likes, comments | `socialActions`, then `likeCount` and `commentCount` | `r_organization_social` |
+  | page | proof of a zero | `posts` (`author`, `lifecycleState`), only for a post the statistics leave out | `r_organization_social` |
 
-  The analytics endpoint is the primary source, but it only covers the authenticated
-  member's own posts. For a personal post every metric comes from it and `socialActions`
-  is never called. When `REACTION` or `COMMENT` fails, which in practice means a company
-  page post, the driver asks `socialActions` for likes and comments, for those posts
-  only. A page post therefore comes back with likes and comments and null views, reach,
-  shares and saves (page impressions would need `organizationalEntityShareStatistics`,
-  not wired up yet). `REACTION` counts every reaction type, like
-  `likesSummary.totalLikes`. `POST_SAVE` needs `LinkedIn-Version` 202604 or later; on
-  an older `drivers.linkedin.api_version`, saves stay null.
+  **A member's posts.** The analytics endpoint only covers the authenticated member's own
+  posts. Every metric comes from it and `socialActions` is only called when `REACTION` or
+  `COMMENT` fails, for those posts only. That is also what happens to a page's post whose
+  page is not named: it comes back with likes and comments (which take
+  `r_organization_social` there), and null views, reach, shares and saves. `REACTION`
+  counts every reaction type, like `likesSummary.totalLikes`.
+  `POST_SAVE` needs `LinkedIn-Version` 202604 or later; on an older
+  `drivers.linkedin.api_version`, saves stay null.
 
-  A post is returned whenever any source produced a metric; a failed source leaves its
-  fields null, with the counts in `raw['analytics']` and, when called,
-  `raw['socialActions']` or `raw['socialActions_error']`. An error (and no
-  `PostMetrics`) is reported only when nothing came back for that URN, preferring a
-  retryable failure so a throttled call still retries.
+  **A page's posts.** One statistics request covers up to 10 posts of the page, plus one
+  `socialActions` request per post, and one `posts` request per post the statistics leave
+  out. Refs are grouped by account, then by the `organization_urn` and `is_person` they
+  carry, so one account can hold several pages and the member's own posts.
+  - The counts are organic only (sponsored activity is in LinkedIn's Ad Analytics).
+    `clickCount` and `engagement` stay in `raw['shareStatistics']`; saves are null. Reach
+    is null when LinkedIn leaves it out, unless the post has 0 impressions.
+  - LinkedIn leaves a post out of the statistics, without an error, when it has no
+    activity, but also when it was deleted or is not the page's. So the driver reads the
+    post itself: views, reach and shares are 0 only when its author is the page, it is
+    `PUBLISHED`, and `socialActions` shows no like or comment. A 404 is `not_found`.
+    Anything else leaves them null: another author (`configuration`), a member's own post
+    (LinkedIn answers 403, `permission`), a call that failed.
+  - The statistics only cover a rolling 12 months. An older post (its id holds its
+    creation date) is not asked for: views, reach and shares are null, never 0, and
+    `raw['shareStatistics_error']` has the reason `unsupported`. Keep the last values you
+    stored if you want to go on showing them.
+  - A 403 on the statistics is `permission`: the token lacks `rw_organization_admin`, or
+    its member is not an `ADMINISTRATOR` of the page. Likes and comments are kept. Don't
+    rely on it to detect a page the member doesn't manage: LinkedIn can answer 200.
+  - A count can fall below zero (an unlike of a sponsored like is taken off the organic
+    count): it is read as 0, and raw keeps the number LinkedIn sent.
+
+  Whenever views, reach and shares are null for a page's post,
+  `raw['shareStatistics_error']` says why.
+
+  A post is returned whenever any source produced a metric. A failed source leaves its
+  fields null and is described in raw: `raw['analytics']` (null counts) for a member's
+  post, `raw['shareStatistics_error']` for a page's, `raw['socialActions_error']` for both,
+  the last two as `status`, `reason` and `message`. An error (and no `PostMetrics`) is
+  reported only when nothing came back for that URN, preferring a retryable failure so a
+  throttled call still retries (for a page's post, `not_found` comes first: a 404 there is
+  always the post itself).
 - **LinkedIn account metrics** read person vs entity straight from the URN you pass as `accountId`:
   `urn:li:person:…` uses `memberFollowersCount?q=me` (the token owner); any other typed
   entity (`urn:li:organization:…`, `urn:li:school:…`, brand) is treated as an
